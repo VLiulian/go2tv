@@ -116,6 +116,7 @@ type FyneScreen struct {
 	dlnaSeekRestart        bool
 	castingMediaType       string // MIME type of currently casting media
 	resumeSession          resumePlaybackSession
+	remoteCast             remoteCastState
 	hotkeysSuspendCount    int32
 	Crash                  *crashlog.Session
 	PendingCrashPath       string

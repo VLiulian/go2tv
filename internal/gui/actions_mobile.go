@@ -362,13 +362,27 @@ func playMobileAction(screen *FyneScreen, replace bool) {
 		}
 	}
 
-	// Active Chromecast session: client connected and playing/paused
-	if client := screen.chromecastClient; client != nil && client.IsConnected() && isActivePlayback && !replace {
+	// Active Chromecast session: client playing/paused. A client whose
+	// socket died (the phone slept, Wi-Fi switched) still owns the session:
+	// treating it as no session would restart the media from the beginning.
+	if client := screen.chromecastClient; client != nil && isActivePlayback && !replace && (client.IsConnected() || chromecastClientOwnsDevice(client, screen.getActiveDevice())) {
 		// The screen state can be stale (a session that died or finished
 		// while unobserved), so toggle on the device's live state instead
 		// of writing a command into a possibly dead socket.
-		status, err := client.GetStatus()
+		var status *castprotocol.CastStatus
+		err := castprotocol.ErrCastDisconnected
+		if client.IsConnected() {
+			status, err = client.GetStatus()
+		}
 		if err != nil {
+			// The receiver usually kept playing; take it back over.
+			if fresh := reconnectChromecast(claimCtx, screen, screen.currentChromecastActionID(), client, chromecastControlReconnectWindow); fresh != nil {
+				client = fresh
+				status, err = client.GetStatus()
+			}
+		}
+		if err != nil {
+			screen.noteInterruptedCast()
 			dropDeadChromecastSession(screen, client)
 			return
 		}
@@ -389,6 +403,9 @@ func playMobileAction(screen *FyneScreen, replace bool) {
 			screen.updateScreenState("Playing")
 		default:
 			// IDLE: playback ended while the UI still showed a session.
+			if status.IdleReason == "ERROR" {
+				screen.noteInterruptedCast()
+			}
 			dropDeadChromecastSession(screen, client)
 		}
 		return
@@ -947,6 +964,7 @@ func stopActionInternal(screen *FyneScreen, wait bool) {
 	// Clean up temp files
 	removeTempFile(&screen.tempMediaFile)
 	removeTempFile(&screen.tempSubsFile)
+	screen.endRemoteCast()
 
 	// Keep the timeline on screen during a transcoded seek restart;
 	// showDLNATranscodeTimeline repositions it once playback resumes.
@@ -1209,6 +1227,7 @@ func startAfreshPlayButton(screen *FyneScreen) {
 	})
 	screen.ffmpegSeek = 0
 	screen.mediaDuration = 0
+	screen.endRemoteCast()
 }
 
 // chromecastPlayAction handles playback on Chromecast devices.
@@ -1296,6 +1315,9 @@ func chromecastPlayAction(screen *FyneScreen, actionID uint64, startupCtx contex
 	screen.clearResumeSession()
 	screen.ffmpegSeek = 0
 	screen.mediaDuration = 0
+	screen.endRemoteCast()
+	screen.remoteCast.beginCast()
+	interruptedAt := screen.remoteCast.takeInterrupted(screen.MediaText.Text)
 	screen.captureChromecastSubtitleSettings()
 
 	if screen.ExternalMediaURL.Checked {
@@ -1348,7 +1370,19 @@ func chromecastPlayAction(screen *FyneScreen, actionID uint64, startupCtx contex
 			var stream io.ReadCloser
 			if tcOpts.AudioOnly {
 				input = httphandlers.RemoteMediaURL{URL: mediaURL, OnTitle: screen.radioRelayTitles(mediaURL)}
+			} else if path, duration, ok := openRemoteTranscodeSource(startupCtx, screen, mediaURL, mediaType); ok {
+				// Byte ranges make the URL behave like a local file: known
+				// duration, seeking, and resumed downloads after a drop.
+				input = path
+				screen.mediaDuration = duration
+				if start, ok := interruptedResumeStart(interruptedAt, duration); ok {
+					screen.ffmpegSeek = start
+					tcOpts.SeekSeconds = start
+				}
 			} else {
+				if startupCtx.Err() != nil {
+					return
+				}
 				stream, err = utils.StreamURL(streamCtx, mediaURL)
 				if err != nil {
 					check(w, err)
@@ -1498,8 +1532,9 @@ func chromecastPlayAction(screen *FyneScreen, actionID uint64, startupCtx contex
 		return
 	}
 
-	// Use LIVE stream type for URL streams (DMR shows LIVE badge, but buffer unchanged)
-	live := screen.ExternalMediaURL.Checked
+	// Use LIVE stream type for URL streams (DMR shows LIVE badge, but buffer
+	// unchanged), unless the transcode found the source duration.
+	live := screen.ExternalMediaURL.Checked && screen.mediaDuration == 0
 	listenAddress := ""
 	if parsedMediaURL, err := url.Parse(mediaURL); err == nil {
 		listenAddress = parsedMediaURL.Host
@@ -1641,6 +1676,9 @@ func chromecastTranscodedSeek(screen *FyneScreen, seekPos int) {
 }
 
 func mobileMediaForTranscodedSeek(screen *FyneScreen) (any, error) {
+	if path := screen.remoteCast.sourcePath(); path != "" {
+		return path, nil
+	}
 	if screen.tempMediaFile != "" {
 		if _, err := os.Stat(screen.tempMediaFile); err == nil {
 			return screen.tempMediaFile, nil
@@ -1706,7 +1744,7 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 			}
 			// Capture client once to avoid race with stopAction nilling it
 			client := screen.chromecastClient
-			if client == nil || !client.IsConnected() {
+			if client == nil {
 				return
 			}
 			server := screen.httpserver
@@ -1716,7 +1754,16 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 				continue
 			}
 
-			status, err := client.GetStatus()
+			// The receive loop closes a socket whose reads fail; it is also
+			// the PING responder, so the receiver has dropped us. That is a
+			// lost connection to restore, not a reason to stop watching.
+			var status *castprotocol.CastStatus
+			err := castprotocol.ErrCastDisconnected
+			if client.IsConnected() {
+				status, err = client.GetStatus()
+			} else {
+				statusErrs = max(statusErrs, chromecastLostConnPolls-1)
+			}
 			if err != nil {
 				fyne.Do(func() { screen.SlideBar.setChromecastDuration(client, actionID, 0, false) })
 				statusErrs++
@@ -1729,6 +1776,18 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 				nearEnd := mediaStarted &&
 					stallLastTime >= 0 && stallDuration > 0 &&
 					stallLastTime >= stallDuration-chromecastStallWindowSeconds
+
+				if !nearEnd {
+					// The receiver usually keeps playing through a control
+					// drop, e.g. while the phone wakes or switches networks.
+					if reconnectChromecast(ctx, screen, actionID, client, chromecastReconnectWindow) != nil {
+						statusErrs = 0
+						continue
+					}
+					if !screen.isChromecastActionCurrent(actionID) {
+						return
+					}
+				}
 
 				// Drop the dead client so follow-up actions reconnect
 				// from scratch instead of reusing it.
@@ -1745,6 +1804,7 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 				}
 
 				// Mid-media status loss is not completion.
+				screen.noteInterruptedCast()
 				if screen.httpserver != nil {
 					server := screen.httpserver
 					screen.httpserver = nil
@@ -1799,6 +1859,17 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 				if mediaStarted {
 					if !screen.isChromecastActionCurrent(actionID) {
 						return
+					}
+					// A stream that failed mid-way (receiver error, source
+					// gone for too long) reloads where it stopped.
+					if start, ok := chromecastRecoveryStart(status.IdleReason, screen.mediaDuration, screen.remoteCast.lastPosition(), screen.remoteCast.recoveriesSpent()); ok {
+						client.Log().Warn("playback stopped mid-stream; reloading", "Method", "chromecastStatusWatcher", "IdleReason", status.IdleReason, "Position", start)
+						screen.remoteCast.spendRecovery(start)
+						chromecastTranscodedSeek(screen, start)
+						return
+					}
+					if status.IdleReason == "ERROR" {
+						screen.noteInterruptedCast()
 					}
 					finishChromecastMedia(screen)
 					return
@@ -1859,6 +1930,7 @@ func chromecastStatusWatcher(ctx context.Context, screen *FyneScreen, actionID u
 					screen.EndPos.Set(utils.SecondsToClockTime(int(duration)))
 				})
 				screen.persistResumeProgress(int(shownTime), duration, false)
+				screen.remoteCast.notePosition(shownTime)
 			}
 
 			// Near-end stall safety net: natural completion is detected via
